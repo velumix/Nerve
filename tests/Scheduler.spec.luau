@@ -273,6 +273,43 @@ return function()
 	b1:Disconnect()
 	b2:Disconnect()
 
+	-- 8. Zero-overhead Dormant tasks + Group pause/resume + automatic idle connection teardown
+	local dormantRuns = 0
+	local preConnBefore = connectedPhases.PreAnimation or 0
+	local preDiscBefore = disconnectedPhases.PreAnimation or 0
+	local hDormant = clientSched:Schedule({
+		Name = "IdleFeature",
+		Group = "WaterFx",
+		Phase = "PreAnimation",
+		Dormant = true,
+		Callback = function()
+			dormantRuns += 1
+		end,
+	})
+	assert(hDormant:IsDormant() and not hDormant:IsActive(), "Dormant task must start dormant")
+	assert(
+		(connectedPhases.PreAnimation or 0) == preConnBefore,
+		"Starting dormant must NOT bind a RunService connection"
+	)
+	clientSched:Step("PreAnimation", 0.016)
+	assert(dormantRuns == 0, "Dormant task must not execute")
+
+	-- Resume via group wakes task and lazily connects PreAnimation
+	local resumedCount = clientSched:ResumeGroup("WaterFx")
+	assert(resumedCount == 1 and hDormant:IsActive(), "ResumeGroup must wake dormant tasks")
+	assert((connectedPhases.PreAnimation or 0) == preConnBefore + 1, "Waking task must bind PreAnimation")
+	clientSched:Step("PreAnimation", 0.016)
+	assert(dormantRuns == 1, "Resumed task must run")
+
+	-- Pause via group tears down idle PreAnimation connection automatically
+	clientSched:PauseGroup("WaterFx")
+	assert(hDormant:IsDormant(), "PauseGroup must return task to dormant state")
+	assert(
+		(disconnectedPhases.PreAnimation or 0) == preDiscBefore + 1,
+		"Pausing last active task in a phase must disconnect its RunService signal"
+	)
+	hDormant:Disconnect()
+
 	clientSched:Destroy()
 	assert(unboundRenderSteps["Nerve.Scheduler.RenderStep.200"] == 1, "Destroy must unbind render step buckets")
 	serverSched:Destroy()

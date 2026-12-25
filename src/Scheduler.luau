@@ -59,7 +59,9 @@ export type StepCallback = (dt: number, elapsed: number) -> ()
 	.MaxConsecutiveDrops number? -- Optional cap on consecutive dropped frames for `"Unreliable"` tasks.
 	.Stagger number? -- Optional initial delay offset in seconds before the first interval tick.
 	.MaxCatchUp number? -- Maximum interval ticks executed per frame (defaults to `1`).
-	.Enabled boolean? -- Starts active when `true` or `nil`; starts paused when `false`.
+	.Group string? -- Optional subsystem group name for batch `PauseGroup`/`ResumeGroup` control.
+	.Dormant boolean? -- When `true`, registers the task in zero-overhead dormant state until resumed.
+	.Enabled boolean? -- Starts active when `true` or `nil`; starts dormant/paused when `false`.
 	@within Scheduler
 ]=]
 export type TaskConfig = {
@@ -80,6 +82,8 @@ export type TaskConfig = {
 	MaxConsecutiveDrops: number?,
 	Stagger: number?,
 	MaxCatchUp: number?,
+	Group: string?,
+	Dormant: boolean?,
 	Enabled: boolean?,
 }
 
@@ -90,11 +94,12 @@ export type TaskConfig = {
 	.Mode ScheduleMode
 	.Priority number
 	.RenderPriority number?
+	.Group string?
 	@within Scheduler
 
-	Handle returned by `Schedule` to pause, resume, reconfigure, or disconnect a
-	scheduled task. Exposes both `Disconnect` and `Destroy` for `Trove`
-	compatibility.
+	Handle returned by `Schedule` to pause (make dormant), resume (wake),
+	reconfigure, or disconnect a scheduled task. Exposes both `Disconnect` and
+	`Destroy` for `Trove` compatibility.
 ]=]
 export type TaskHandle = {
 	Name: string,
@@ -102,20 +107,26 @@ export type TaskHandle = {
 	Mode: ScheduleMode,
 	Priority: number,
 	RenderPriority: number?,
+	Group: string?,
 	Pause: (self: TaskHandle) -> (),
 	Resume: (self: TaskHandle) -> (),
+	Sleep: (self: TaskHandle) -> (),
+	Wake: (self: TaskHandle) -> (),
+	SetDormant: (self: TaskHandle, dormant: boolean) -> (),
 	SetInterval: (self: TaskHandle, interval: number?) -> (),
 	SetRate: (self: TaskHandle, rateHz: number?) -> (),
 	SetMode: (self: TaskHandle, mode: ScheduleMode) -> (),
 	SetPriority: (self: TaskHandle, priority: number) -> (),
 	IsActive: (self: TaskHandle) -> boolean,
 	IsPaused: (self: TaskHandle) -> boolean,
+	IsDormant: (self: TaskHandle) -> boolean,
 	Disconnect: (self: TaskHandle) -> (),
 	Destroy: (self: TaskHandle) -> (),
 }
 
 export type TaskStats = {
 	Name: string,
+	Group: string?,
 	Phase: PhaseName,
 	Mode: ScheduleMode,
 	Priority: number,
@@ -123,6 +134,7 @@ export type TaskStats = {
 	Interval: number,
 	EffectiveInterval: number,
 	Paused: boolean,
+	Dormant: boolean,
 	Runs: number,
 	Dropped: number,
 	Errors: number,
@@ -135,6 +147,7 @@ export type SchedulerStats = {
 	Realm: "Client" | "Server",
 	ActiveTasks: number,
 	PausedTasks: number,
+	DormantTasks: number,
 	PhaseConnections: number,
 	RenderBuckets: number,
 	TotalSteps: number,
@@ -165,6 +178,7 @@ export type SchedulerDriverOptions = {
 type TaskRecord = {
 	Id: number,
 	Name: string,
+	Group: string?,
 	Phase: PhaseName,
 	Mode: ScheduleMode,
 	Priority: number,
@@ -184,6 +198,7 @@ type TaskRecord = {
 	Elapsed: number,
 	Callback: StepCallback,
 	Paused: boolean,
+	InBucket: boolean,
 	Disconnected: boolean,
 	ProfileLabel: string,
 	Runs: number,
@@ -346,9 +361,11 @@ local function compactBucket(bucket: BucketState)
 	local writeIdx = 1
 	for readIdx = 1, #tasks do
 		local record = tasks[readIdx]
-		if not record.Disconnected then
+		if not record.Disconnected and not record.Paused then
 			tasks[writeIdx] = record
 			writeIdx += 1
+		else
+			record.InBucket = false
 		end
 	end
 	for clearIdx = writeIdx, #tasks do
@@ -811,13 +828,23 @@ function Scheduler.Schedule(self: SchedulerInstance, config: TaskConfig): TaskHa
 	local maxCatchUp = if config.MaxCatchUp ~= nil then math.floor(config.MaxCatchUp) else 1
 	assert(maxCatchUp >= 1, `[Nerve.Scheduler] MaxCatchUp for "{config.Name}" must be >= 1`)
 
+	local group = config.Group
+	if group ~= nil then
+		assert(
+			type(group) == "string" and #group > 0,
+			`[Nerve.Scheduler] Group for "{config.Name}" must be a non-empty string`
+		)
+	end
+
+	local startDormant = config.Dormant == true or config.Enabled == false
+
 	self._nextTaskId += 1
 	local taskId = self._nextTaskId
-	local bucket = self:_ensureBucket(phase, renderPriority)
 
 	local record: TaskRecord = {
 		Id = taskId,
 		Name = config.Name,
+		Group = group,
 		Phase = phase,
 		Mode = mode,
 		Priority = priority,
@@ -836,7 +863,8 @@ function Scheduler.Schedule(self: SchedulerInstance, config: TaskConfig): TaskHa
 		StaggerRemaining = stagger,
 		Elapsed = 0,
 		Callback = config.Callback,
-		Paused = config.Enabled == false,
+		Paused = startDormant,
+		InBucket = false,
 		Disconnected = false,
 		ProfileLabel = `Nerve.Step.{config.Name}`,
 		Runs = 0,
@@ -851,8 +879,9 @@ function Scheduler.Schedule(self: SchedulerInstance, config: TaskConfig): TaskHa
 	}
 
 	self._tasksById[taskId] = record
-	table.insert(bucket.Tasks, record)
-	bucket.Dirty = true
+	if not startDormant then
+		self:_attachRecord(record)
+	end
 
 	local handle: TaskHandle
 	handle = {
@@ -861,15 +890,21 @@ function Scheduler.Schedule(self: SchedulerInstance, config: TaskConfig): TaskHa
 		Mode = record.Mode,
 		Priority = record.Priority,
 		RenderPriority = record.RenderPriority,
+		Group = record.Group,
 		Pause = function()
-			if not record.Disconnected then
-				record.Paused = true
-			end
+			self:_setRecordDormant(record, true)
 		end,
 		Resume = function()
-			if not record.Disconnected then
-				record.Paused = false
-			end
+			self:_setRecordDormant(record, false)
+		end,
+		Sleep = function()
+			self:_setRecordDormant(record, true)
+		end,
+		Wake = function()
+			self:_setRecordDormant(record, false)
+		end,
+		SetDormant = function(_, dormant: boolean)
+			self:_setRecordDormant(record, dormant == true)
 		end,
 		SetInterval = function(_, newInterval: number?)
 			local resolved = if newInterval ~= nil then newInterval else 0
@@ -910,13 +945,19 @@ function Scheduler.Schedule(self: SchedulerInstance, config: TaskConfig): TaskHa
 			)
 			record.Priority = newPriority
 			handle.Priority = newPriority
-			bucket.Dirty = true
+			local activeBucket = self._buckets[makeBucketKey(record.Phase, record.RenderPriority)]
+			if activeBucket then
+				activeBucket.Dirty = true
+			end
 		end,
 		IsActive = function(): boolean
 			return not record.Disconnected and not record.Paused
 		end,
 		IsPaused = function(): boolean
 			return record.Paused
+		end,
+		IsDormant = function(): boolean
+			return record.Paused and not record.Disconnected
 		end,
 		Disconnect = function()
 			if record.Disconnected then
@@ -925,11 +966,7 @@ function Scheduler.Schedule(self: SchedulerInstance, config: TaskConfig): TaskHa
 			record.Disconnected = true
 			record.Paused = true
 			self._tasksById[taskId] = nil
-			bucket.PendingRemovals = true
-			if not bucket.Stepping then
-				compactBucket(bucket)
-				self:_teardownBucketIfEmpty(bucket)
-			end
+			self:_detachRecord(record)
 		end,
 		Destroy = function()
 			handle:Disconnect()
@@ -938,6 +975,100 @@ function Scheduler.Schedule(self: SchedulerInstance, config: TaskConfig): TaskHa
 	record.Handle = handle
 
 	return handle
+end
+
+function Scheduler._attachRecord(self: SchedulerInstance, record: TaskRecord)
+	if record.Disconnected or record.InBucket then
+		return
+	end
+	local bucket = self:_ensureBucket(record.Phase, record.RenderPriority)
+	record.InBucket = true
+	table.insert(bucket.Tasks, record)
+	bucket.Dirty = true
+end
+
+function Scheduler._detachRecord(self: SchedulerInstance, record: TaskRecord)
+	if not record.InBucket then
+		return
+	end
+	local bucket = self._buckets[makeBucketKey(record.Phase, record.RenderPriority)]
+	if not bucket then
+		record.InBucket = false
+		return
+	end
+	bucket.PendingRemovals = true
+	if not bucket.Stepping then
+		compactBucket(bucket)
+		self:_teardownBucketIfEmpty(bucket)
+	end
+end
+
+function Scheduler._setRecordDormant(self: SchedulerInstance, record: TaskRecord, dormant: boolean)
+	if record.Disconnected then
+		return
+	end
+	if dormant then
+		if record.Paused then
+			return
+		end
+		record.Paused = true
+		self:_detachRecord(record)
+	else
+		if not record.Paused then
+			return
+		end
+		record.Paused = false
+		record.Accumulator = 0
+		record.ConsecutiveDrops = 0
+		self:_attachRecord(record)
+	end
+end
+
+--[=[
+	Pauses or resumes all tasks matching `name`, returning the number of tasks
+	updated. Dormant tasks incur zero per-frame iteration overhead and release
+	idle RunService connections automatically.
+]=]
+function Scheduler.SetDormant(self: SchedulerInstance, name: string, dormant: boolean): number
+	local updated = 0
+	for _, record in self._tasksById do
+		if not record.Disconnected and record.Name == name then
+			self:_setRecordDormant(record, dormant == true)
+			updated += 1
+		end
+	end
+	return updated
+end
+
+function Scheduler.PauseTask(self: SchedulerInstance, name: string): number
+	return self:SetDormant(name, true)
+end
+
+function Scheduler.ResumeTask(self: SchedulerInstance, name: string): number
+	return self:SetDormant(name, false)
+end
+
+--[=[
+	Pauses or resumes all tasks belonging to `group`, returning the number of
+	tasks updated.
+]=]
+function Scheduler.SetGroupDormant(self: SchedulerInstance, group: string, dormant: boolean): number
+	local updated = 0
+	for _, record in self._tasksById do
+		if not record.Disconnected and record.Group == group then
+			self:_setRecordDormant(record, dormant == true)
+			updated += 1
+		end
+	end
+	return updated
+end
+
+function Scheduler.PauseGroup(self: SchedulerInstance, group: string): number
+	return self:SetGroupDormant(group, true)
+end
+
+function Scheduler.ResumeGroup(self: SchedulerInstance, group: string): number
+	return self:SetGroupDormant(group, false)
 end
 
 --[=[
@@ -1031,6 +1162,7 @@ function Scheduler.GetStats(self: SchedulerInstance): SchedulerStats
 			local avgMs = if record.Runs > 0 then (record.TotalDurationSec / record.Runs) * 1000 else 0
 			table.insert(tasks, {
 				Name = record.Name,
+				Group = record.Group,
 				Phase = record.Phase,
 				Mode = record.Mode,
 				Priority = record.Priority,
@@ -1038,6 +1170,7 @@ function Scheduler.GetStats(self: SchedulerInstance): SchedulerStats
 				Interval = record.Interval,
 				EffectiveInterval = record.EffectiveInterval,
 				Paused = record.Paused,
+				Dormant = record.Paused,
 				Runs = record.Runs,
 				Dropped = record.Dropped,
 				Errors = record.Errors,
@@ -1062,6 +1195,7 @@ function Scheduler.GetStats(self: SchedulerInstance): SchedulerStats
 		Realm = if self._isClient and not self._isServer then "Client" else "Server",
 		ActiveTasks = activeTasks,
 		PausedTasks = pausedTasks,
+		DormantTasks = pausedTasks,
 		PhaseConnections = phaseConnections,
 		RenderBuckets = renderBuckets,
 		TotalSteps = self._totalSteps,
