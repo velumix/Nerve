@@ -141,7 +141,13 @@ NerveClient.Util = NerveClient.Dependencies
 local Promise = require(NerveClient.Dependencies.Promise)
 local ByteNetRuntime = require(script.Parent.Runtime)
 local Lifecycle = require(script.Parent.Lifecycle)
+local SchedulerModule = require(script.Parent.Scheduler)
 local Schema = require(script.Parent.Schema)
+
+local clientScheduler = SchedulerModule.New({
+	IsClient = true,
+	IsServer = false,
+})
 
 NerveClient.Schema = Schema
 NerveClient.ByteNet = require(NerveClient.Dependencies.ByteNet)
@@ -149,6 +155,47 @@ NerveClient.Promise = Promise
 NerveClient.SignalClass = require(NerveClient.Dependencies.Signal)
 NerveClient.Method = ByteNetRuntime.Method
 NerveClient.Signal = ByteNetRuntime.Signal
+NerveClient.Scheduler = clientScheduler
+NerveClient.Phase = SchedulerModule.Phase
+NerveClient.Priority = SchedulerModule.Priority
+
+--[=[
+	Registers a task on the centralized client [Scheduler]. Accepts canonical
+	phases (`"PreRender"`, `"PreAnimation"`, `"PreSimulation"`,
+	`"PostSimulation"`) as well as legacy aliases (`"RenderStepped"`,
+	`"Stepped"`, `"Heartbeat"`).
+
+	@param config TaskConfig
+	@return TaskHandle
+	@tag scheduling
+]=]
+function NerveClient.Schedule(config: SchedulerModule.TaskConfig): SchedulerModule.TaskHandle
+	return clientScheduler:Schedule(config)
+end
+
+--[=[
+	Registers a periodic interval task on the centralized client [Scheduler].
+
+	@param interval number
+	@param name string
+	@param callback StepCallback
+	@param options table?
+	@return TaskHandle
+	@tag scheduling
+]=]
+function NerveClient.ScheduleEvery(
+	interval: number,
+	name: string,
+	callback: SchedulerModule.StepCallback,
+	options: {
+		Phase: SchedulerModule.PhaseInput?,
+		Priority: number?,
+		Stagger: number?,
+		MaxCatchUp: number?,
+	}?
+): SchedulerModule.TaskHandle
+	return clientScheduler:Every(interval, name, callback, options)
+end
 
 --[=[
 	Lazily requires one of Nerve's bundled utilities by name.
@@ -401,6 +448,7 @@ function NerveClient.Start(options: NerveClientOptions?)
 			return Lifecycle.Run(controllers, "NerveStart", "controller", Promise)
 		end)
 		:andThen(function()
+			Lifecycle.BindScheduled(controllers, clientScheduler, "controller")
 			startedComplete = true
 			settleStartWaiters(true)
 		end)

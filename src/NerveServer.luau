@@ -139,12 +139,58 @@ NerveServer.Util = NerveServer.Dependencies
 local Promise = require(NerveServer.Dependencies.Promise)
 local ByteNetRuntime = require(script.Parent.Runtime)
 local Lifecycle = require(script.Parent.Lifecycle)
+local SchedulerModule = require(script.Parent.Scheduler)
 local Schema = require(script.Parent.Schema)
+
+local serverScheduler = SchedulerModule.New({
+	IsClient = false,
+	IsServer = true,
+})
 
 NerveServer.Schema = Schema
 NerveServer.ByteNet = require(NerveServer.Dependencies.ByteNet)
 NerveServer.Promise = Promise
 NerveServer.SignalClass = require(NerveServer.Dependencies.Signal)
+NerveServer.Scheduler = serverScheduler
+NerveServer.Phase = SchedulerModule.Phase
+NerveServer.Priority = SchedulerModule.Priority
+
+--[=[
+	Registers a task on the centralized server [Scheduler]. Accepts
+	`"PreAnimation"`, `"PreSimulation"` (`"Stepped"`), and `"PostSimulation"`
+	(`"Heartbeat"`). Rejects client-only `"PreRender"`.
+
+	@param config TaskConfig
+	@return TaskHandle
+	@tag scheduling
+]=]
+function NerveServer.Schedule(config: SchedulerModule.TaskConfig): SchedulerModule.TaskHandle
+	return serverScheduler:Schedule(config)
+end
+
+--[=[
+	Registers a periodic interval task on the centralized server [Scheduler].
+
+	@param interval number
+	@param name string
+	@param callback StepCallback
+	@param options table?
+	@return TaskHandle
+	@tag scheduling
+]=]
+function NerveServer.ScheduleEvery(
+	interval: number,
+	name: string,
+	callback: SchedulerModule.StepCallback,
+	options: {
+		Phase: SchedulerModule.PhaseInput?,
+		Priority: number?,
+		Stagger: number?,
+		MaxCatchUp: number?,
+	}?
+): SchedulerModule.TaskHandle
+	return serverScheduler:Every(interval, name, callback, options)
+end
 
 --[=[
 	Lazily requires one of Nerve's bundled utilities by name.
@@ -432,6 +478,7 @@ function NerveServer.Start(options: NerveServerOptions?)
 			return Lifecycle.Run(services, "NerveStart", "service", Promise)
 		end)
 		:andThen(function()
+			Lifecycle.BindScheduled(services, serverScheduler, "service")
 			startedComplete = true
 			settleStartWaiters(true)
 		end)

@@ -54,4 +54,62 @@ function Lifecycle.Run(
 	return Promise.all(phasePromises)
 end
 
+local SCHEDULE_HOOKS = table.freeze({
+	{ Method = "NervePreRender", Phase = "PreRender" },
+	{ Method = "NervePreAnimation", Phase = "PreAnimation" },
+	{ Method = "NervePreSimulation", Phase = "PreSimulation" },
+	{ Method = "NervePostSimulation", Phase = "PostSimulation" },
+	{ Method = "NerveStep", Phase = "PostSimulation" },
+})
+
+function Lifecycle.BindScheduled(objects: { [string]: LifecycleObject }, scheduler: any, objectKind: string): { any }
+	local handles = {}
+
+	for _, object in getSortedObjects(objects) do
+		local stepConfig = if type(object.StepConfig) == "table" then object.StepConfig else nil
+		for _, hook in SCHEDULE_HOOKS do
+			local stepMethod = object[hook.Method]
+			if type(stepMethod) ~= "function" then
+				continue
+			end
+
+			local hookConfig = if stepConfig then (stepConfig[hook.Method] or stepConfig[hook.Phase]) else nil
+			local priority = if type(hookConfig) == "table" and hookConfig.Priority ~= nil
+				then hookConfig.Priority
+				else object.StepPriority
+			local interval = if type(hookConfig) == "table" and hookConfig.Interval ~= nil
+				then hookConfig.Interval
+				else object.StepInterval
+			local stagger = if type(hookConfig) == "table" and hookConfig.Stagger ~= nil
+				then hookConfig.Stagger
+				else object.StepStagger
+			local renderPriority = if type(hookConfig) == "table" and hookConfig.RenderPriority ~= nil
+				then hookConfig.RenderPriority
+				else (if hook.Phase == "PreRender" then object.RenderPriority else nil)
+			local maxCatchUp = if type(hookConfig) == "table" then hookConfig.MaxCatchUp else nil
+
+			local ok, handleOrErr = pcall(function()
+				return scheduler:Schedule({
+					Name = `{object.Name}.{hook.Method}`,
+					Phase = hook.Phase,
+					Priority = priority,
+					RenderPriority = renderPriority,
+					Interval = interval,
+					Stagger = stagger,
+					MaxCatchUp = maxCatchUp,
+					Callback = function(dt: number, elapsed: number)
+						stepMethod(object, dt, elapsed)
+					end,
+				})
+			end)
+			if not ok then
+				error(`[Nerve] {objectKind} "{object.Name}" failed to bind {hook.Method}: {tostring(handleOrErr)}`, 2)
+			end
+			table.insert(handles, handleOrErr)
+		end
+	end
+
+	return handles
+end
+
 return table.freeze(Lifecycle)
