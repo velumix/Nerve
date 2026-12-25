@@ -157,6 +157,7 @@ NerveClient.Method = ByteNetRuntime.Method
 NerveClient.Signal = ByteNetRuntime.Signal
 NerveClient.Scheduler = clientScheduler
 NerveClient.Phase = SchedulerModule.Phase
+NerveClient.Mode = SchedulerModule.Mode
 NerveClient.Priority = SchedulerModule.Priority
 
 --[=[

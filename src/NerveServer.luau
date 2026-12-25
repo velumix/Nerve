@@ -153,6 +153,7 @@ NerveServer.Promise = Promise
 NerveServer.SignalClass = require(NerveServer.Dependencies.Signal)
 NerveServer.Scheduler = serverScheduler
 NerveServer.Phase = SchedulerModule.Phase
+NerveServer.Mode = SchedulerModule.Mode
 NerveServer.Priority = SchedulerModule.Priority
 
 --[=[

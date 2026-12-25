@@ -186,6 +186,93 @@ return function()
 	local stats = clientSched:GetStats()
 	assert(stats.Realm == "Client" and stats.ActiveTasks == 2 and stats.RenderBuckets == 1, "Unexpected client stats")
 
+	-- 7. Adaptive, Unreliable, Budgeted, and Rate (Hz) modes
+	local adaptiveRuns = 0
+	local adaptiveHandle = clientSched:Schedule({
+		Name = "AdaptiveFx",
+		Phase = "PostSimulation",
+		Mode = Scheduler.Mode.Adaptive,
+		MinInterval = 0.05,
+		MaxInterval = 0.25,
+		TargetFrameMs = 16.67,
+		Callback = function()
+			adaptiveRuns += 1
+		end,
+	})
+	-- Healthy 60Hz frames: should fire at ~0.05s
+	for _ = 1, 4 do
+		clientSched:Step("PostSimulation", 0.016)
+	end
+	assert(adaptiveRuns >= 1, `Adaptive task should run at MinInterval when healthy; runs={adaptiveRuns}`)
+	local runsBeforeSpike = adaptiveRuns
+	-- Heavy 60ms frame spikes: effective interval scales up toward MaxInterval (0.25s)
+	clientSched:Step("PostSimulation", 0.06)
+	clientSched:Step("PostSimulation", 0.06)
+	local adaptiveStats = clientSched:GetStats()
+	local foundAdaptive = nil
+	for _, entry in adaptiveStats.Tasks do
+		if entry.Name == "AdaptiveFx" then
+			foundAdaptive = entry
+			break
+		end
+	end
+	assert(
+		foundAdaptive ~= nil and foundAdaptive.EffectiveInterval > 0.05,
+		"Adaptive interval must scale up under load"
+	)
+	assert(adaptiveRuns >= runsBeforeSpike, "Adaptive runs counter must stay monotonic")
+	adaptiveHandle:Disconnect()
+
+	-- Unreliable mode: drops frames when dt exceeds threshold, honors MaxConsecutiveDrops
+	local unreliableRuns = 0
+	local unreliableHandle = clientSched:Schedule({
+		Name = "CosmeticRipple",
+		Phase = "PostSimulation",
+		Mode = Scheduler.Mode.Unreliable,
+		DropDtThreshold = 0.03,
+		MaxConsecutiveDrops = 2,
+		Callback = function()
+			unreliableRuns += 1
+		end,
+	})
+	clientSched:Step("PostSimulation", 0.05) -- dropped #1
+	clientSched:Step("PostSimulation", 0.05) -- dropped #2
+	assert(unreliableRuns == 0, "Unreliable task must drop frames above DropDtThreshold")
+	clientSched:Step("PostSimulation", 0.05) -- hits MaxConsecutiveDrops=2, forced run
+	assert(unreliableRuns == 1, "Unreliable task must honor MaxConsecutiveDrops cap")
+	unreliableHandle:Disconnect()
+
+	-- Budgeted mode: round-robin cooperative execution within phase BudgetMs
+	local budgetOrder = {}
+	local b1 = clientSched:Schedule({
+		Name = "BgA",
+		Phase = "PostSimulation",
+		Mode = Scheduler.Mode.Budgeted,
+		BudgetMs = 2,
+		Callback = function()
+			table.insert(budgetOrder, "A")
+			now += 0.003 -- exceeds 2ms budget so BgB defers to next frame
+		end,
+	})
+	local b2 = clientSched:Schedule({
+		Name = "BgB",
+		Phase = "PostSimulation",
+		Mode = Scheduler.Mode.Budgeted,
+		BudgetMs = 2,
+		Callback = function()
+			table.insert(budgetOrder, "B")
+			now += 0.003
+		end,
+	})
+	clientSched:Step("PostSimulation", 0.016)
+	clientSched:Step("PostSimulation", 0.016)
+	assert(
+		#budgetOrder == 2 and budgetOrder[1] == "A" and budgetOrder[2] == "B",
+		"Budgeted tasks must round-robin fairly"
+	)
+	b1:Disconnect()
+	b2:Disconnect()
+
 	clientSched:Destroy()
 	assert(unboundRenderSteps["Nerve.Scheduler.RenderStep.200"] == 1, "Destroy must unbind render step buckets")
 	serverSched:Destroy()
